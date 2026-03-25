@@ -1,0 +1,289 @@
+"""dlt pipeline for EuroGrid-Sync.
+
+This pipeline ingests:
+- Watchlist / configuration from Postgres
+- Generation + day-ahead price time series from ENTSO-E
+
+It writes the raw data into DuckDB for downstream dbt modeling.
+
+To run:
+    python -m dlt.run_pipeline
+
+If you do not have an ENTSO-E API key yet, set `ENTSOE_API_KEY=__DUMMY__` to run in sample mode.
+"""
+
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import dlt
+import psycopg2
+from dotenv import load_dotenv
+
+try:
+    # `entsoe-py` is optional for sample mode
+    from entsoe import EntsoePandasClient
+except ImportError:  # pragma: no cover
+    EntsoePandasClient = None
+
+
+ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
+
+
+def _load_env() -> None:
+    if ENV_PATH.exists():
+        load_dotenv(dotenv_path=ENV_PATH)
+
+
+def _postgres_conn_params() -> dict:
+    return {
+        "host": os.getenv("POSTGRES_HOST", "localhost"),
+        "port": int(os.getenv("POSTGRES_PORT", "5432")),
+        "user": os.getenv("POSTGRES_USER", "eurogrid"),
+        "password": os.getenv("POSTGRES_PASSWORD", "eurogrid"),
+        "dbname": os.getenv("POSTGRES_DB", "eurogrid"),
+    }
+
+
+def _duckdb_path() -> str:
+    return os.getenv("DUCKDB_PATH", "duckdb/warehouse.duckdb")
+
+
+def _state_path() -> Path:
+    return Path(__file__).resolve().parents[1] / "dlt_state.json"
+
+
+def _read_state() -> dict:
+    path = _state_path()
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return {}
+
+
+def _write_state(state: dict) -> None:
+    _state_path().write_text(json.dumps(state, indent=2))
+
+
+def _get_country_zone(country_code: str) -> str:
+    """Maps ISO-2 countries to ENTSO-E bidding zones.
+
+    This is a small, opinionated mapping that works for a handful of common zones.
+    If you want more coverage, extend this mapping.
+    """
+
+    mapping = {
+        "DE": "10Y1001A1001A83F",  # Germany
+        "FR": "10YFR-RTE------C",  # France
+        "ES": "10YES-REE------0",  # Spain
+        # Add more here as needed.
+    }
+    return mapping.get(country_code.upper(), country_code)
+
+
+@dlt.resource
+def watchlist() -> dict:
+    """Load the list of countries to track from Postgres."""
+
+    conn = psycopg2.connect(**_postgres_conn_params())
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT country_code, country_name, min_carbon_intensity, max_carbon_intensity FROM watchlisted_countries"
+    )
+    for country_code, country_name, min_ci, max_ci in cur.fetchall():
+        yield {
+            "country_code": country_code,
+            "country_name": country_name,
+            "min_carbon_intensity": min_ci,
+            "max_carbon_intensity": max_ci,
+            "bidding_zone": _get_country_zone(country_code),
+        }
+    cur.close()
+    conn.close()
+
+
+@dlt.resource
+def entsoe_generation(watchlist: list[dict]) -> dict:
+    """Fetch total generation for each watchlisted country."""
+
+    api_key = os.getenv("ENTSOE_API_KEY", "__DUMMY__")
+    if api_key in (None, "", "__DUMMY__") or EntsoePandasClient is None:
+        # Sample mode: yield a tiny fixed dataset for local testing.
+        now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        yield {
+            "country_code": "DE",
+            "timestamp": now.isoformat(),
+            "generation_mw": 46000,
+            "source": "sample",
+        }
+        return
+
+    client = EntsoePandasClient(api_key=api_key)
+
+    state = _read_state().get("entsoe_generation", {})
+    now = datetime.now(timezone.utc)
+    default_start = now - timedelta(hours=48)
+
+    for config in watchlist:
+        zone = config["bidding_zone"]
+        last = state.get(zone)
+        start = datetime.fromisoformat(last) if last else default_start
+        end = now
+
+        # ENTSO-E restricts max one month per call; keep it small.
+        df = client.query_generation(zone, start=start, end=end)
+        if df is None or df.empty:
+            continue
+
+        # Convert the pandas Series / DataFrame to iterable dicts.
+        for ts, value in df.iteritems():
+            yield {
+                "country_code": config["country_code"],
+                "timestamp": ts.isoformat(),
+                "generation_mw": float(value),
+                "bidding_zone": zone,
+            }
+
+        state[zone] = df.index.max().isoformat()
+
+    full_state = _read_state()
+    full_state["entsoe_generation"] = state
+    _write_state(full_state)
+
+
+@dlt.resource
+def entsoe_generation_by_fuel(watchlist: list[dict]) -> dict:
+    """Fetch generation by fuel type for carbon intensity calculation."""
+
+    api_key = os.getenv("ENTSOE_API_KEY", "__DUMMY__")
+    if api_key in (None, "", "__DUMMY__") or EntsoePandasClient is None:
+        # Sample mode: yield generation mix.
+        now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        for fuel_type in ["Coal", "Gas", "Wind", "Solar", "Nuclear", "Hydro"]:
+            yield {
+                "country_code": "DE",
+                "timestamp": now.isoformat(),
+                "fuel_type": fuel_type,
+                "generation_mw": 5000 + hash(fuel_type) % 5000,
+                "source": "sample",
+            }
+        return
+
+    client = EntsoePandasClient(api_key=api_key)
+
+    state = _read_state().get("entsoe_generation_by_fuel", {})
+    now = datetime.now(timezone.utc)
+    default_start = now - timedelta(hours=48)
+
+    for config in watchlist:
+        zone = config["bidding_zone"]
+        last = state.get(zone)
+        start = datetime.fromisoformat(last) if last else default_start
+        end = now
+
+        # Query generation per unit type. Returns a dict of fuel_type -> Series.
+        try:
+            df_dict = client.query_generation_per_unit_type(zone, start=start, end=end)
+        except Exception:
+            # Fallback if the specific method doesn't exist or API doesn't support it.
+            continue
+
+        if not df_dict:
+            continue
+
+        for fuel_type, df in df_dict.items():
+            if df is None or df.empty:
+                continue
+            for ts, value in df.iteritems():
+                yield {
+                    "country_code": config["country_code"],
+                    "timestamp": ts.isoformat(),
+                    "fuel_type": fuel_type,
+                    "generation_mw": float(value),
+                    "bidding_zone": zone,
+                }
+
+        state[zone] = now.isoformat()
+
+    full_state = _read_state()
+    full_state["entsoe_generation_by_fuel"] = state
+    _write_state(full_state)
+
+
+@dlt.resource
+def entsoe_prices(watchlist: list[dict]) -> dict:
+    """Fetch day-ahead prices for each watchlisted country."""
+
+    api_key = os.getenv("ENTSOE_API_KEY", "__DUMMY__")
+    if api_key in (None, "", "__DUMMY__") or EntsoePandasClient is None:
+        now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        yield {
+            "country_code": "DE",
+            "timestamp": now.isoformat(),
+            "price_eur_mwh": 43.1,
+            "source": "sample",
+        }
+        return
+
+    client = EntsoePandasClient(api_key=api_key)
+
+    state = _read_state().get("entsoe_prices", {})
+    now = datetime.now(timezone.utc)
+    default_start = now - timedelta(hours=48)
+
+    for config in watchlist:
+        zone = config["bidding_zone"]
+        last = state.get(zone)
+        start = datetime.fromisoformat(last) if last else default_start
+        end = now
+
+        df = client.query_day_ahead_prices(zone, start=start, end=end)
+        if df is None or df.empty:
+            continue
+
+        for ts, value in df.iteritems():
+            yield {
+                "country_code": config["country_code"],
+                "timestamp": ts.isoformat(),
+                "price_eur_mwh": float(value),
+                "bidding_zone": zone,
+            }
+
+        state[zone] = df.index.max().isoformat()
+
+    full_state = _read_state()
+    full_state["entsoe_prices"] = state
+    _write_state(full_state)
+
+
+def run() -> None:
+    """Run the full pipeline and write to DuckDB."""
+
+    _load_env()
+    duckdb_path = _duckdb_path()
+    Path(duckdb_path).parent.mkdir(parents=True, exist_ok=True)
+
+    # Pull the watchlist first so the other resources can be driven from it.
+    watchlist_data = list(watchlist())
+
+    pipeline = dlt.pipeline(
+        pipeline_name="eurogrid",
+        destination="duckdb",
+        destination_path=duckdb_path,
+        dataset_name="raw",
+        full_refresh=False,
+    )
+
+    pipeline.run(
+        watchlist_data,
+        entsoe_generation(watchlist_data),
+        entsoe_generation_by_fuel(watchlist_data),
+        entsoe_prices(watchlist_data),
+    )
+
+
+if __name__ == "__main__":
+    run()

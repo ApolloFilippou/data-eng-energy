@@ -1,0 +1,39 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: eurogrid
+      POSTGRES_PASSWORD: eurogrid
+      POSTGRES_DB: eurogrid
+    volumes:
+      - ./infra/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5432:5432"
+
+  dagster:
+    image: dagster/dagster:latest
+    ports:
+      - "3000:3000" # dagit
+    environment:
+      PYTHONPATH: /opt/dagster/app
+      DAGSTER_HOME: /opt/dagster/dagster_home
+      DAGSTER_PYTHON_MODULE: dagster_repository
+      DAGSTER_WORKSPACE: /opt/dagster/app/dagster/workspace.yaml
+    volumes:
+      - ./:/opt/dagster/app
+    command: ["dagit", "-h", "0.0.0.0", "-p", "3000"]
+
+  dagster-daemon:
+    image: dagster/dagster:latest
+    depends_on:
+      - dagster
+    volumes:
+      - ./:/opt/dagster/app
+    environment:
+      PYTHONPATH: /opt/dagster/app
+      DAGSTER_HOME: /opt/dagster/dagster_home
+      DAGSTER_PYTHON_MODULE: dagster_repository
+      DAGSTER_WORKSPACE: /opt/dagster/app/dagster/workspace.yaml
+    command: ["dagster-daemon", "run"]

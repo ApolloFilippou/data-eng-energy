@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# dlt state
+dlt_state.json
+
+# DuckDB
+duckdb/*.duckdb
+
+# Environment
+.env
+
+# VSCode
+.vscode/
+
+# Logs
+*.log
+
+# dbt
+dbt_packages/
+.target/
