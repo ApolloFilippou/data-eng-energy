@@ -17,7 +17,12 @@ import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import psycopg2
+from entsoe import EntsoePandasClient
+from dotenv import load_dotenv
+
 import dlt
+from dlt import resource, pipeline, run
 import psycopg2
 from dotenv import load_dotenv
 
@@ -84,7 +89,7 @@ def _get_country_zone(country_code: str) -> str:
     return mapping.get(country_code.upper(), country_code)
 
 
-@dlt.resource
+@resource
 def watchlist() -> dict:
     """Load the list of countries to track from Postgres."""
 
@@ -105,7 +110,7 @@ def watchlist() -> dict:
     conn.close()
 
 
-@dlt.resource
+@resource
 def entsoe_generation(watchlist: list[dict]) -> dict:
     """Fetch total generation for each watchlisted country."""
 
@@ -154,7 +159,7 @@ def entsoe_generation(watchlist: list[dict]) -> dict:
     _write_state(full_state)
 
 
-@dlt.resource
+@resource
 def entsoe_generation_by_fuel(watchlist: list[dict]) -> dict:
     """Fetch generation by fuel type for carbon intensity calculation."""
 
@@ -213,7 +218,7 @@ def entsoe_generation_by_fuel(watchlist: list[dict]) -> dict:
     _write_state(full_state)
 
 
-@dlt.resource
+@resource
 def entsoe_prices(watchlist: list[dict]) -> dict:
     """Fetch day-ahead prices for each watchlisted country."""
 
@@ -269,7 +274,7 @@ def run() -> None:
     # Pull the watchlist first so the other resources can be driven from it.
     watchlist_data = list(watchlist())
 
-    pipeline = dlt.pipeline(
+    pipeline = pipeline(
         pipeline_name="eurogrid",
         destination="duckdb",
         destination_path=duckdb_path,

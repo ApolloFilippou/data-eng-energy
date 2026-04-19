@@ -31,7 +31,7 @@ def run_dlt_pipeline(context):
         context.log.info("Loading environment variables from %s", env_file)
 
     # Import and run the pipeline directly.
-    from dlt.run_pipeline import run as run_dlt
+    from ingestion.run_pipeline import run as run_dlt
 
     run_dlt()
     context.log.info("dlt pipeline completed")

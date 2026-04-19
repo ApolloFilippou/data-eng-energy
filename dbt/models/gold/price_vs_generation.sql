@@ -2,7 +2,7 @@
 
 select
   country_code,
-  date_trunc('day', timestamp) as day,
+  date(timestamp::timestamptz) as day,
   avg(generation_mw) as avg_generation_mw,
   avg(price_eur_mwh) as avg_price_eur_mwh,
   case

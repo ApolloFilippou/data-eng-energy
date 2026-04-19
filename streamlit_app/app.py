@@ -11,14 +11,14 @@ from dotenv import load_dotenv
 def load_data(duckdb_path: str) -> pd.DataFrame:
     con = duckdb.connect(duckdb_path)
     # Read the gold model produced by dbt
-    df = con.execute("select * from price_vs_generation").df()
+    df = con.execute("select * from raw.price_vs_generation").df()
     return df
 
 
 @st.cache_data
 def load_watchlist(duckdb_path: str) -> pd.DataFrame:
     con = duckdb.connect(duckdb_path)
-    return con.execute("select * from watchlist").df()
+    return con.execute("select * from raw.watchlist").df()
 
 
 def main() -> None:
@@ -43,8 +43,8 @@ def main() -> None:
 
     st.sidebar.header("Date range")
     if not df.empty:
-        min_date = pd.to_datetime(df["day"]).min().date()
-        max_date = pd.to_datetime(df["day"]).max().date()
+        min_date = df["day"].dt.date.min()
+        max_date = df["day"].dt.date.max()
     else:
         min_date, max_date = datetime.utcnow().date(), datetime.utcnow().date()
 
@@ -57,7 +57,7 @@ def main() -> None:
     start_date, end_date = date_range
 
     filtered = df.query(
-        "country_code in @selected and day >= @start_date and day <= @end_date"
+        "country_code in @selected and day.dt.date >= @start_date and day.dt.date <= @end_date"
     ).copy()
 
     if filtered.empty:

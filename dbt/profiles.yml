@@ -4,5 +4,6 @@ eurogrid:
     dev:
       type: duckdb
       path: ../duckdb/warehouse.duckdb
+      schema: raw
       threads: 1
       extensions: []

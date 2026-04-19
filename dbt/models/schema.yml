@@ -7,6 +7,8 @@ sources:
         description: "Configuration table loaded from Postgres."
       - name: entsoe_generation
         description: "Raw generation time series from ENTSO-E."
+      - name: entsoe_generation_by_fuel
+        description: "Raw generation by fuel type from ENTSO-E."
       - name: entsoe_prices
         description: "Raw day-ahead prices from ENTSO-E."
 

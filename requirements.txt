@@ -1,4 +1,4 @@
-dagster>=2.0.0
+dagster>=1.13.0
 # Dagster DBT integration
 dagster-dbt>=0.13.0
 
