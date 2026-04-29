@@ -1,0 +1,14 @@
+# Local Dagster instance configuration.
+# Dagster will use SQLite (default) for run storage, event log, and schedule state.
+# This file is used when running Dagster outside Docker.
+#
+# Set DAGSTER_HOME to point to this directory before starting dagster-webserver.
+
+run_coordinator:
+  module: dagster.core.run_coordinator
+  class: DefaultRunCoordinator
+
+# Tell the daemon where to find the code.
+# This is equivalent to workspace.yaml for the daemon process.
+code_servers:
+  reload_timeout: 60

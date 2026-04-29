@@ -18,7 +18,7 @@ from pathlib import Path
 
 import duckdb
 from dagster import job, op, repository, schedule, sensor, DefaultSensorStatus
-from dagster import RunRequest, SkipReason
+from dagster import In, Nothing, RunRequest, SkipReason
 
 
 @op(description="Run the dlt ingestion pipeline to get raw data into DuckDB.")
@@ -37,7 +37,10 @@ def run_dlt_pipeline(context):
     context.log.info("dlt pipeline completed")
 
 
-@op(description="Run dbt models using the local DuckDB warehouse.")
+@op(
+    ins={"after": In(Nothing)},
+    description="Run dbt models using the local DuckDB warehouse.",
+)
 def run_dbt(context):
     repo_root = Path(__file__).resolve().parent
     dbt_dir = repo_root / "dbt"
@@ -48,6 +51,7 @@ def run_dbt(context):
 
     context.log.info("Running dbt deps/build/test in %s", dbt_dir)
 
+    subprocess.run(["dbt", "clean"], cwd=dbt_dir, check=True, env=env)
     subprocess.run(["dbt", "deps"], cwd=dbt_dir, check=True, env=env)
     subprocess.run(["dbt", "run"], cwd=dbt_dir, check=True, env=env)
     subprocess.run(["dbt", "test"], cwd=dbt_dir, check=True, env=env)

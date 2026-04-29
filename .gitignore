@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *.pyo
 *.pyd
+.venv/
 
 # dlt state
 dlt_state.json
@@ -22,3 +23,12 @@ duckdb/*.duckdb
 # dbt
 dbt_packages/
 .target/
+
+# Dagster local home (run storage, event logs)
+dagster_home/storage/
+dagster_home/history/
+dagster_home/schedules/
+dagster_home/logs/
+
+# Local run scripts PID files
+.pids/

@@ -42,9 +42,21 @@ Your pipeline then:
 
 ---
 
-## ✅ Quick Start (Local Development)
+## ✅ Quick Start
 
-### 1) Clone the repo
+There are **two ways** to run this project:
+
+| | **Docker** | **Local (no Docker)** |
+|---|---|---|
+| **Postgres** | Auto-provisioned via `docker compose` | Optional — pipeline falls back to hardcoded watchlist |
+| **Dagster** | Runs in containers | Runs natively on your machine |
+| **Setup** | `docker compose up -d` | `.\scripts\setup_local.ps1` (Windows) or `bash scripts/setup_local.sh` |
+
+---
+
+### Option A: Docker Setup
+
+#### 1) Clone the repo
 
 ```bash
 cd ~/somewhere
@@ -52,7 +64,7 @@ git clone <repo-url> eurogrid-sync
 cd eurogrid-sync
 ```
 
-### 2) Install dependencies & set up secrets
+#### 2) Install dependencies & set up secrets
 
 Create a Python virtual environment and install the required packages:
 
@@ -72,7 +84,7 @@ cp .env.example .env
 
 ⚠️ You need an ENTSO‑E API key (free, requires email confirmation).
 
-### 3) Start the stack (Postgres + Dagster)
+#### 3) Start the stack (Postgres + Dagster)
 
 ```bash
 docker compose up -d
@@ -81,7 +93,7 @@ docker compose up -d
 - Postgres will be available at `localhost:5432`
 - Dagit (Dagster UI) will be available at http://localhost:3000
 
-### 4) Run the pipeline (first ingestion)
+#### 4) Run the pipeline (first ingestion)
 
 From your host terminal (outside Docker):
 
@@ -91,7 +103,7 @@ python -m dlt.run_pipeline
 
 ⚠️ This will pull data from ENTSO‑E (requires `ENTSOE_API_KEY`) and store it in `duckdb/warehouse.duckdb`.
 
-### 5) Run dbt transformations
+#### 5) Run dbt transformations
 
 ```bash
 cd dbt
@@ -101,7 +113,7 @@ dbt run
 dbt test
 ```
 
-### 6) Launch the dashboard
+#### 6) Launch the dashboard
 
 ```bash
 streamlit run streamlit_app/app.py
@@ -111,13 +123,117 @@ Then open http://localhost:8501 in your browser.
 
 ---
 
+### Option B: Local Setup (No Docker)
+
+If you cannot install Docker (e.g. corporate restrictions), you can run everything natively. **No PostgreSQL installation is required** — the ingestion pipeline automatically falls back to a hardcoded watchlist (DE, FR, ES) when Postgres is unavailable.
+
+#### Prerequisites
+
+- Python 3.12+
+- (Optional) PostgreSQL 15+ — only if you want to manage the watchlist via a database
+
+#### 1) Clone the repo
+
+```bash
+git clone <repo-url> eurogrid-sync
+cd eurogrid-sync
+```
+
+#### 2) Run the setup script
+
+**Windows (PowerShell):**
+```powershell
+.\scripts\setup_local.ps1
+```
+
+**macOS / Linux:**
+```bash
+bash scripts/setup_local.sh
+```
+
+This will:
+- Create a `.venv` virtual environment
+- Install all Python dependencies (including `dbt-duckdb` and `dagster-webserver`)
+- Prepare the local `dagster_home/` directory
+- Copy `.env.example` → `.env` if `.env` doesn't exist yet
+
+#### 3) Configure your API key
+
+Edit `.env` and set your ENTSO-E API key:
+
+```
+ENTSOE_API_KEY=your-key-here
+```
+
+Or use `ENTSOE_API_KEY=__DUMMY__` to run with sample data (no API key needed).
+
+#### 4a) Start all services (Dagster + Streamlit)
+
+**Windows (PowerShell):**
+```powershell
+.\scripts\run_local.ps1
+```
+
+**macOS / Linux:**
+```bash
+bash scripts/run_local.sh
+```
+
+This starts:
+- **Dagster webserver** at http://localhost:3000
+- **Dagster daemon** (schedules + sensors) in the background
+- **Streamlit dashboard** at http://localhost:8501
+
+To stop all services:
+```powershell
+.\scripts\run_local.ps1 -StopAll          # Windows
+bash scripts/run_local.sh stop             # macOS / Linux
+```
+
+#### 4b) Or: run the pipeline once (without Dagster)
+
+If you just want to test the pipeline without Dagster orchestration:
+
+**Windows (PowerShell):**
+```powershell
+.\scripts\run_pipeline_local.ps1
+```
+
+**macOS / Linux:**
+```bash
+bash scripts/run_pipeline_local.sh
+```
+
+This runs `dlt ingestion` → `dbt run` → `dbt test` sequentially, then exits.
+
+#### 5) (Optional) Local PostgreSQL
+
+If you want full parity with the Docker setup (managing the watchlist via Postgres):
+
+1. Install PostgreSQL 15+ locally
+2. Create a database and user:
+   ```sql
+   CREATE USER eurogrid WITH PASSWORD 'eurogrid';
+   CREATE DATABASE eurogrid OWNER eurogrid;
+   ```
+3. Run the seed script:
+   ```bash
+   psql -U eurogrid -d eurogrid -f infra/init.sql
+   ```
+4. The default env vars in `.env.example` already point to `localhost:5432`
+
+---
+
 ## 🧭 Project Structure
 
-- `docker-compose.yml` – spins up Postgres + Dagster environment.
+- `docker-compose.yml` – spins up Postgres + Dagster environment (Docker path).
+- `scripts/` – setup and run scripts for local development (no Docker).
 - `infra/init.sql` – creates the local watchlist configuration table in Postgres.
-- `dlt/` – pipeline definitions for ingesting ENTSO‑E + Postgres data into DuckDB.
+- `ingestion/` – dlt pipeline for ingesting ENTSO‑E + Postgres data into DuckDB.
 - `dbt/` – transformations (Bronze → Silver → Gold) + tests.
-- `dagster/` – asset/job definitions and orchestration logic.
+- `dagster/` – workspace configuration for the Dagster code server.
+- `dagster_repository.py` – Dagster job, schedule, and sensor definitions.
+- `dagster_home/` – local Dagster instance config (SQLite-backed, created by setup script).
 - `streamlit_app/` – lightweight dashboard that reads from DuckDB.
 
 ---
@@ -175,14 +291,25 @@ The `.github/workflows/ci.yml` workflow runs on every push:
 
 ## 🔧 Helpful Commands
 
+### Docker
+
 | Purpose | Command |
-|--------|---------|
+|--------|--------|
 | Start services | `docker compose up -d` |
 | Stop services | `docker compose down` |
-| Re-run ingestion | `python -m dlt.run_pipeline` |
+| Re-run ingestion | `python -m ingestion.run_pipeline` |
 | Run dbt models | `cd dbt && (export DBT_PROFILES_DIR=$(pwd) && dbt run)` |
 | Run dbt tests | `cd dbt && (export DBT_PROFILES_DIR=$(pwd) && dbt test)` |
 | Run dashboard | `streamlit run streamlit_app/app.py` |
+
+### Local (no Docker)
+
+| Purpose | Command (Windows) | Command (macOS/Linux) |
+|--------|-------------------|----------------------|
+| First-time setup | `.\scripts\setup_local.ps1` | `bash scripts/setup_local.sh` |
+| Start all services | `.\scripts\run_local.ps1` | `bash scripts/run_local.sh` |
+| Stop all services | `.\scripts\run_local.ps1 -StopAll` | `bash scripts/run_local.sh stop` |
+| One-shot pipeline run | `.\scripts\run_pipeline_local.ps1` | `bash scripts/run_pipeline_local.sh` |
 
 ---
 
@@ -198,6 +325,7 @@ The `.github/workflows/ci.yml` workflow runs on every push:
 - ✅ **Carbon intensity computation** (DONE)
 - ✅ **Dagster schedule + sensor** (DONE)
 - ✅ **GitHub Actions CI** (DONE)
+- ✅ **Docker-free local development** (DONE)
 - Add Slack alerting when carbon intensity crosses thresholds
 - Add a feature store (cache daily aggregates for faster serving)
 - Implement a more sophisticated carbon accounting model (account for transmission losses, demand patterns)

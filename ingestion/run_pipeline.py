@@ -17,20 +17,17 @@ import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import psycopg2
-from entsoe import EntsoePandasClient
-from dotenv import load_dotenv
+import certifi
 import duckdb
-
-import dlt
-from dlt import resource, pipeline, run
-
 import pandas as pd
 import psycopg2
+import truststore
 from dotenv import load_dotenv
 
+import dlt
+from dlt import resource, pipeline
+
 try:
-    # `entsoe-py` is optional for sample mode
     from entsoe import EntsoePandasClient
 except ImportError:  # pragma: no cover
     EntsoePandasClient = None
@@ -42,6 +39,9 @@ ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
 def _load_env() -> None:
     if ENV_PATH.exists():
         load_dotenv(dotenv_path=ENV_PATH)
+    # Use the OS native certificate store for SSL verification (needed for
+    # corporate proxies / Windows Store Python where certifi lacks the CA).
+    truststore.inject_into_ssl()
 
 
 def _postgres_conn_params() -> dict:
@@ -51,6 +51,7 @@ def _postgres_conn_params() -> dict:
         "user": os.getenv("POSTGRES_USER", "eurogrid"),
         "password": os.getenv("POSTGRES_PASSWORD", "eurogrid"),
         "dbname": os.getenv("POSTGRES_DB", "eurogrid"),
+        "connect_timeout": 5,
     }
 
 
@@ -96,12 +97,24 @@ def _get_country_zone(country_code: str) -> str:
 def watchlist() -> dict:
     """Load the list of countries to track from Postgres."""
 
-    conn = psycopg2.connect(**_postgres_conn_params())
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT country_code, country_name, min_carbon_intensity, max_carbon_intensity FROM watchlisted_countries"
-    )
-    for country_code, country_name, min_ci, max_ci in cur.fetchall():
+    try:
+        conn = psycopg2.connect(**_postgres_conn_params())
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT country_code, country_name, min_carbon_intensity, max_carbon_intensity FROM watchlisted_countries"
+        )
+        rows = cur.fetchall()
+        cur.close()
+        conn.close()
+    except Exception:
+        # Fallback when Postgres is not available (e.g. Docker not running).
+        rows = [
+            ("DE", "Germany", 0, 250),
+            ("FR", "France", 0, 150),
+            ("ES", "Spain", 0, 150),
+        ]
+
+    for country_code, country_name, min_ci, max_ci in rows:
         yield {
             "country_code": country_code,
             "country_name": country_name,
@@ -109,8 +122,6 @@ def watchlist() -> dict:
             "max_carbon_intensity": max_ci,
             "bidding_zone": _get_country_zone(country_code),
         }
-    cur.close()
-    conn.close()
 
 
 @resource
@@ -209,14 +220,17 @@ def entsoe_generation_by_fuel(watchlist: list[dict]) -> dict:
             df = client.query_generation(zone, start=start_ts, end=end_ts)
         except Exception:
             continue
+        if df is None or df.empty:
+            continue
 
-        for fuel_type in df.columns:
-            series = df[fuel_type]
+        for col in df.columns:
+            fuel_type = col[0] if isinstance(col, tuple) else col
+            series = df[col]
             for ts, value in series.items():
                 yield {
                     "country_code": config["country_code"],
                     "timestamp": ts.isoformat() if hasattr(ts, 'isoformat') else str(ts),
-                    "fuel_type": fuel_type,
+                    "fuel_type": str(fuel_type),
                     "generation_mw": float(value) if not pd.isna(value) else 0.0,
                     "bidding_zone": zone,
                 }
@@ -247,7 +261,7 @@ def entsoe_prices(watchlist: list[dict]) -> dict:
 
     state = _read_state().get("entsoe_prices", {})
     now = datetime.now(timezone.utc)
-    default_start = now  # Day-ahead prices start from now
+    default_start = now - timedelta(days=1)
 
     for config in watchlist:
         zone = config["bidding_zone"]

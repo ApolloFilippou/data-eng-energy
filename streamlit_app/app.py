@@ -7,18 +7,29 @@ import streamlit as st
 from dotenv import load_dotenv
 
 
-@st.cache_data
-def load_data(duckdb_path: str) -> pd.DataFrame:
-    con = duckdb.connect(duckdb_path)
-    # Read the gold model produced by dbt
-    df = con.execute("select * from raw.price_vs_generation").df()
+@st.cache_data(ttl=60)
+def load_data(duckdb_path: str) -> pd.DataFrame | None:
+    con = duckdb.connect(duckdb_path, read_only=True)
+    try:
+        # Read the gold model produced by dbt
+        df = con.execute("select * from raw.price_vs_generation").df()
+    except duckdb.CatalogException:
+        return None
+    finally:
+        con.close()
     return df
 
 
-@st.cache_data
-def load_watchlist(duckdb_path: str) -> pd.DataFrame:
-    con = duckdb.connect(duckdb_path)
-    return con.execute("select * from raw.watchlist").df()
+@st.cache_data(ttl=60)
+def load_watchlist(duckdb_path: str) -> pd.DataFrame | None:
+    con = duckdb.connect(duckdb_path, read_only=True)
+    try:
+        df = con.execute("select * from raw.watchlist").df()
+    except duckdb.CatalogException:
+        return None
+    finally:
+        con.close()
+    return df
 
 
 def main() -> None:
@@ -30,12 +41,30 @@ def main() -> None:
 
     if not os.path.exists(duckdb_path):
         st.error(
-            "DuckDB warehouse not found. Run the ingestion pipeline first (see README)."
+            "DuckDB warehouse not found. Run the ingestion pipeline first:\n\n"
+            "  `.\\scripts\\run_pipeline_local.ps1`  (Windows)\n\n"
+            "  `bash scripts/run_pipeline_local.sh`  (macOS / Linux)"
         )
         return
 
     watchlist = load_watchlist(duckdb_path)
+    if watchlist is None:
+        st.warning(
+            "Watchlist table not found. The ingestion pipeline has not run yet.\n\n"
+            "Run `.\\scripts\\run_pipeline_local.ps1` (Windows) or "
+            "`bash scripts/run_pipeline_local.sh` first."
+        )
+        return
+
     df = load_data(duckdb_path)
+    if df is None:
+        st.warning(
+            "Gold-layer table `price_vs_generation` not found. "
+            "dbt transformations have not run yet.\n\n"
+            "Run `.\\scripts\\run_pipeline_local.ps1` (Windows) or "
+            "`bash scripts/run_pipeline_local.sh` to ingest data and run dbt."
+        )
+        return
 
     st.sidebar.header("Watchlist")
     countries = watchlist["country_code"].sort_values().unique().tolist()

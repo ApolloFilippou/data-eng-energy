@@ -17,17 +17,16 @@ import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import certifi
+import pandas as pd
 import psycopg2
-from entsoe import EntsoePandasClient
+import truststore
 from dotenv import load_dotenv
 
 import dlt
-from dlt import resource, pipeline, run
-import psycopg2
-from dotenv import load_dotenv
+from dlt import resource, pipeline
 
 try:
-    # `entsoe-py` is optional for sample mode
     from entsoe import EntsoePandasClient
 except ImportError:  # pragma: no cover
     EntsoePandasClient = None
@@ -39,6 +38,7 @@ ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
 def _load_env() -> None:
     if ENV_PATH.exists():
         load_dotenv(dotenv_path=ENV_PATH)
+    truststore.inject_into_ssl()
 
 
 def _postgres_conn_params() -> dict:
@@ -130,7 +130,7 @@ def entsoe_generation(watchlist: list[dict]) -> dict:
 
     state = _read_state().get("entsoe_generation", {})
     now = datetime.now(timezone.utc)
-    default_start = now - timedelta(hours=48)
+    default_start = now - timedelta(days=1)
 
     for config in watchlist:
         zone = config["bidding_zone"]
@@ -138,21 +138,29 @@ def entsoe_generation(watchlist: list[dict]) -> dict:
         start = datetime.fromisoformat(last) if last else default_start
         end = now
 
-        # ENTSO-E restricts max one month per call; keep it small.
-        df = client.query_generation(zone, start=start, end=end)
+        start_ts = pd.Timestamp(start)
+        end_ts = pd.Timestamp(end)
+        try:
+            df = client.query_generation(zone, start=start_ts, end=end_ts)
+        except Exception:
+            continue
         if df is None or df.empty:
             continue
 
-        # Convert the pandas Series / DataFrame to iterable dicts.
-        for ts, value in df.iteritems():
+        total_gen = df.sum(axis=1)
+        for ts, value in total_gen.items():
             yield {
                 "country_code": config["country_code"],
-                "timestamp": ts.isoformat(),
+                "timestamp": ts.isoformat() if hasattr(ts, 'isoformat') else str(ts),
                 "generation_mw": float(value),
                 "bidding_zone": zone,
             }
 
-        state[zone] = df.index.max().isoformat()
+        state[zone] = df.index.max()
+        if isinstance(state[zone], tuple):
+            state[zone] = state[zone][0]
+        if hasattr(state[zone], 'isoformat'):
+            state[zone] = state[zone].isoformat()
 
     full_state = _read_state()
     full_state["entsoe_generation"] = state
@@ -181,7 +189,7 @@ def entsoe_generation_by_fuel(watchlist: list[dict]) -> dict:
 
     state = _read_state().get("entsoe_generation_by_fuel", {})
     now = datetime.now(timezone.utc)
-    default_start = now - timedelta(hours=48)
+    default_start = now - timedelta(days=1)
 
     for config in watchlist:
         zone = config["bidding_zone"]
@@ -189,25 +197,24 @@ def entsoe_generation_by_fuel(watchlist: list[dict]) -> dict:
         start = datetime.fromisoformat(last) if last else default_start
         end = now
 
-        # Query generation per unit type. Returns a dict of fuel_type -> Series.
+        start_ts = pd.Timestamp(start)
+        end_ts = pd.Timestamp(end)
         try:
-            df_dict = client.query_generation_per_unit_type(zone, start=start, end=end)
+            df = client.query_generation(zone, start=start_ts, end=end_ts)
         except Exception:
-            # Fallback if the specific method doesn't exist or API doesn't support it.
+            continue
+        if df is None or df.empty:
             continue
 
-        if not df_dict:
-            continue
-
-        for fuel_type, df in df_dict.items():
-            if df is None or df.empty:
-                continue
-            for ts, value in df.iteritems():
+        for col in df.columns:
+            fuel_type = col[0] if isinstance(col, tuple) else col
+            series = df[col]
+            for ts, value in series.items():
                 yield {
                     "country_code": config["country_code"],
-                    "timestamp": ts.isoformat(),
-                    "fuel_type": fuel_type,
-                    "generation_mw": float(value),
+                    "timestamp": ts.isoformat() if hasattr(ts, 'isoformat') else str(ts),
+                    "fuel_type": str(fuel_type),
+                    "generation_mw": float(value) if not pd.isna(value) else 0.0,
                     "bidding_zone": zone,
                 }
 
@@ -237,27 +244,34 @@ def entsoe_prices(watchlist: list[dict]) -> dict:
 
     state = _read_state().get("entsoe_prices", {})
     now = datetime.now(timezone.utc)
-    default_start = now - timedelta(hours=48)
+    default_start = now - timedelta(days=1)
 
     for config in watchlist:
         zone = config["bidding_zone"]
         last = state.get(zone)
         start = datetime.fromisoformat(last) if last else default_start
-        end = now
+        end = now + timedelta(days=2)
 
-        df = client.query_day_ahead_prices(zone, start=start, end=end)
+        try:
+            df = client.query_day_ahead_prices(zone, start=pd.Timestamp(start), end=pd.Timestamp(end))
+        except Exception:
+            continue
         if df is None or df.empty:
             continue
 
-        for ts, value in df.iteritems():
+        for ts, value in df.items():
             yield {
                 "country_code": config["country_code"],
-                "timestamp": ts.isoformat(),
+                "timestamp": ts.isoformat() if hasattr(ts, 'isoformat') else str(ts),
                 "price_eur_mwh": float(value),
                 "bidding_zone": zone,
             }
 
-        state[zone] = df.index.max().isoformat()
+        state[zone] = df.index.max()
+        if isinstance(state[zone], tuple):
+            state[zone] = state[zone][0]
+        if hasattr(state[zone], 'isoformat'):
+            state[zone] = state[zone].isoformat()
 
     full_state = _read_state()
     full_state["entsoe_prices"] = state
@@ -274,20 +288,19 @@ def run() -> None:
     # Pull the watchlist first so the other resources can be driven from it.
     watchlist_data = list(watchlist())
 
-    pipeline = pipeline(
+    os.environ["DESTINATION__DUCKDB__CREDENTIALS"] = duckdb_path
+
+    pl = pipeline(
         pipeline_name="eurogrid",
         destination="duckdb",
-        destination_path=duckdb_path,
         dataset_name="raw",
-        full_refresh=False,
+        dev_mode=False,
     )
 
-    pipeline.run(
-        watchlist_data,
-        entsoe_generation(watchlist_data),
-        entsoe_generation_by_fuel(watchlist_data),
-        entsoe_prices(watchlist_data),
-    )
+    pl.run(watchlist)
+    pl.run(entsoe_generation(watchlist_data))
+    pl.run(entsoe_generation_by_fuel(watchlist_data))
+    pl.run(entsoe_prices(watchlist_data))
 
 
 if __name__ == "__main__":

@@ -2,14 +2,20 @@ dagster>=1.13.0
 # Dagster DBT integration
 dagster-dbt>=0.13.0
 
+# Dagster webserver (UI)
+dagster-webserver>=1.13.0
+
 # Ingestion / transformation
 dlt>=1.1.0
+dbt-duckdb>=1.7.0
 entsoe-py>=0.6.0
 psycopg2-binary>=2.9.0
 duckdb>=0.8.3
 pandas>=2.0.0
 pyyaml>=6.0
 python-dotenv>=1.0.0
+truststore>=0.9.0
+certifi>=2023.0.0
 
 # Serving
 streamlit>=1.25.0
